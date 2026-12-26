@@ -340,6 +340,11 @@
                                 HorizontalScrollBarVisibility="Disabled"
                                 VerticalScrollBarVisibility="Auto">
                     <ItemsControl ItemsSource="{Binding LiveLog}">
+                      <ItemsControl.ItemsPanel>
+                        <ItemsPanelTemplate>
+                          <VirtualizingStackPanel />
+                        </ItemsPanelTemplate>
+                      </ItemsControl.ItemsPanel>
                       <ItemsControl.ItemTemplate>
                         <DataTemplate x:DataType="vm:LogEventViewModel">
                           <Grid ColumnDefinitions="100,84,160,140,170,360,90,90,100,110,660" MinHeight="28">

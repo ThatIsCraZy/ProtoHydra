@@ -18,17 +18,14 @@ using WHttpMethod = WatsonWebserver.Core.HttpMethod;
 
 namespace DataService.Protocols.Http;
 
-public sealed class HttpFileServerAdapter : IProtocolAdapter
+public sealed class HttpFileServerAdapter : TcpListenerAdapter
 {
-    private readonly ITransferEventBus _eventBus;
     private readonly IAuthenticationPolicy _authenticationPolicy;
     private readonly ICertificateManager? _certificateManager;
     private readonly CertificateSettings? _certificateSettings;
     private readonly bool _useTls;
     private Webserver? _server;
-    private CancellationTokenSource? _serverTokenSource;
-    private Task? _serverTask;
-    private IPEndPoint? _boundEndpoint;
+    private X509Certificate2? _certificate;
 
     public HttpFileServerAdapter(
         ProtocolKind protocol,
@@ -36,14 +33,13 @@ public sealed class HttpFileServerAdapter : IProtocolAdapter
         IAuthenticationPolicy? authenticationPolicy = null,
         ICertificateManager? certificateManager = null,
         CertificateSettings? certificateSettings = null)
+        : base(protocol, eventBus)
     {
         if (protocol is not (ProtocolKind.Http or ProtocolKind.Https))
         {
             throw new ArgumentException("Only HTTP and HTTPS are supported.", nameof(protocol));
         }
 
-        Protocol = protocol;
-        _eventBus = eventBus;
         _authenticationPolicy = authenticationPolicy ?? new AcceptAnyAuthenticationPolicy();
         _certificateManager = certificateManager;
         _certificateSettings = certificateSettings;
@@ -56,149 +52,56 @@ public sealed class HttpFileServerAdapter : IProtocolAdapter
             UsesEncryption: _useTls);
     }
 
-    public ProtocolKind Protocol { get; }
+    public override ProtocolCapabilities Capabilities { get; }
 
-    public ProtocolCapabilities Capabilities { get; }
-
-    public ProtocolRuntimeState State { get; private set; } = ProtocolRuntimeState.Stopped;
-
-    public string? UnavailableReason => null;
-
-    public Task<ProtocolValidationResult> ValidateAsync(
-        ProtocolConfiguration configuration,
-        CancellationToken cancellationToken)
+    protected override async Task StartListenerAsync(
+        ProtocolConfiguration configuration, CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-
-        if (!Directory.Exists(configuration.RootPath))
+        var settings = new WebserverSettings(configuration.BindAddress, configuration.Port, _useTls);
+        if (_useTls)
         {
-            return Task.FromResult(ProtocolValidationResult.Failure("Root folder does not exist."));
-        }
-
-        if (!IPAddress.TryParse(configuration.BindAddress, out var address))
-        {
-            return Task.FromResult(ProtocolValidationResult.Failure("Bind address is invalid."));
-        }
-
-        if (configuration.Port is < IPEndPoint.MinPort or > IPEndPoint.MaxPort)
-        {
-            return Task.FromResult(ProtocolValidationResult.Failure("Port is outside the valid TCP port range."));
-        }
-
-        try
-        {
-            using var listener = new TcpListener(address, configuration.Port);
-            listener.Start();
-            listener.Stop();
-        }
-        catch (SocketException ex)
-        {
-            return Task.FromResult(ProtocolValidationResult.Failure($"Port is not available: {ex.Message}"));
-        }
-
-        return Task.FromResult(ProtocolValidationResult.Success);
-    }
-
-    public async Task StartAsync(
-        ProtocolConfiguration configuration,
-        CancellationToken cancellationToken)
-    {
-        if (State is ProtocolRuntimeState.Running or ProtocolRuntimeState.Starting)
-        {
-            return;
-        }
-
-        State = ProtocolRuntimeState.Starting;
-        Publish(TransferEventKind.ListenerStarting, configuration, TransferResult.Success);
-
-        try
-        {
-            var settings = new WebserverSettings(configuration.BindAddress, configuration.Port, _useTls);
-            if (_useTls)
+            if (_certificateManager is null || _certificateSettings is null)
             {
-                if (_certificateManager is null || _certificateSettings is null)
-                {
-                    throw new InvalidOperationException("HTTPS requires a certificate manager and certificate settings.");
-                }
-
-                settings.Ssl = new SslSettings
-                {
-                    Enable = true,
-                    SslCertificate = await _certificateManager.GetOrCreateAsync(
-                        CertificatePurpose.Https,
-                        _certificateSettings,
-                        cancellationToken)
-                };
+                throw new InvalidOperationException("HTTPS requires a certificate manager and certificate settings.");
             }
 
-            var resolver = new RootPathResolver(configuration.RootPath);
-            _server = new Webserver(settings, context => HandleRequestAsync(context, resolver));
-            _serverTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            _serverTask = Task.Run(() => _server.Start(_serverTokenSource.Token), CancellationToken.None);
-            await WaitUntilListeningAsync(_server, _serverTask, cancellationToken);
-            _boundEndpoint = IPAddress.TryParse(configuration.BindAddress, out var boundAddress)
-                ? new IPEndPoint(boundAddress, configuration.Port)
-                : null;
-            State = ProtocolRuntimeState.Running;
-            Publish(TransferEventKind.ListenerStarted, configuration, TransferResult.Success);
+            _certificate = await _certificateManager.GetOrCreateAsync(
+                CertificatePurpose.Https, _certificateSettings, cancellationToken);
+            settings.Ssl = new SslSettings { Enable = true, SslCertificate = _certificate };
         }
-        catch
+
+        var resolver = new RootPathResolver(configuration.RootPath);
+        var server = new Webserver(settings, context => HandleRequestAsync(context, resolver));
+        _server = server;
+        // Watson.Start returns after binding. Linking the caller's startup token
+        // to the running server can bypass Watson's socket teardown on stop.
+        await Task.Run(() => server.Start(), cancellationToken);
+        if (!server.IsListening)
         {
-            State = ProtocolRuntimeState.Faulted;
-            Publish(TransferEventKind.ListenerFaulted, configuration, TransferResult.Failed);
-            throw;
+            throw new InvalidOperationException("HTTP listener did not start.");
         }
     }
 
-    public async Task StopAsync(CancellationToken cancellationToken)
+    protected override async Task StopListenerAsync(
+        ProtocolConfiguration configuration, CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-
-        if (State is ProtocolRuntimeState.Stopped or ProtocolRuntimeState.Stopping)
+        using var certificate = _certificate;
+        _certificate = null;
+        using (var server = _server)
         {
-            return;
+            _server = null;
+            if (server?.IsListening != true)
+            {
+                return;
+            }
+            server.Stop();
         }
 
-        State = ProtocolRuntimeState.Stopping;
-
-        // Order matters: cancelling the token that was handed to Webserver.Start first
-        // aborts Watson's own teardown and leaks its TcpListener for the lifetime of the
-        // process, so the port can never be reused. Stop/Dispose release it; the token
-        // source is only cleaned up afterwards.
-        try
-        {
-            _server?.Stop();
-        }
-        catch (InvalidOperationException ex) when (ex.Message.Contains("already stopped", StringComparison.OrdinalIgnoreCase))
-        {
-        }
-
-        _server?.Dispose();
-        if (_serverTask is not null)
-        {
-            await Task.WhenAny(_serverTask, Task.Delay(TimeSpan.FromSeconds(5), CancellationToken.None));
-        }
-
-        _serverTokenSource?.Dispose();
-        _serverTokenSource = null;
-        _serverTask = null;
-        _server = null;
-
-        // The listening socket outlives Stop()/Dispose() by a moment. Returning early
-        // makes an immediate restart on the same port (root folder change) fail
-        // validation with "Port is not available".
-        if (_boundEndpoint is not null)
-        {
-            await WaitUntilPortReleasedAsync(_boundEndpoint, cancellationToken);
-            _boundEndpoint = null;
-        }
-
-        State = ProtocolRuntimeState.Stopped;
+        // Finish teardown even if the caller cancels after Stop has closed the socket.
+        await WaitUntilPortReleasedAsync(new IPEndPoint(IPAddress.Parse(configuration.BindAddress), configuration.Port));
     }
 
-    private static async Task WaitUntilPortReleasedAsync(
-        IPEndPoint endpoint,
-        CancellationToken cancellationToken)
+    private static async Task WaitUntilPortReleasedAsync(IPEndPoint endpoint)
     {
         var started = Stopwatch.GetTimestamp();
         while (true)
@@ -218,32 +121,8 @@ public sealed class HttpFileServerAdapter : IProtocolAdapter
                     return;
                 }
 
-                await Task.Delay(25, cancellationToken);
+                await Task.Delay(25);
             }
-        }
-    }
-
-    private static async Task WaitUntilListeningAsync(
-        Webserver server,
-        Task serverTask,
-        CancellationToken cancellationToken)
-    {
-        var started = Stopwatch.GetTimestamp();
-        while (!server.IsListening)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            if (serverTask.IsFaulted)
-            {
-                await serverTask;
-            }
-
-            if (Stopwatch.GetElapsedTime(started) > TimeSpan.FromSeconds(5))
-            {
-                throw new TimeoutException("HTTP listener did not start within 5 seconds.");
-            }
-
-            await Task.Delay(10, cancellationToken);
         }
     }
 
@@ -253,6 +132,7 @@ public sealed class HttpFileServerAdapter : IProtocolAdapter
         var method = context.Request.Method;
         var path = context.Request.Url.RawWithoutQuery;
         var byteCount = 0L;
+        var sent = false;
         var result = TransferResult.Success;
         string? relativePath = null;
         string? fullPath = null;
@@ -297,17 +177,17 @@ public sealed class HttpFileServerAdapter : IProtocolAdapter
 
             if (Directory.Exists(resolved.FullPath))
             {
-                var html = BuildDirectoryListing(resolved);
+                var html = BuildDirectoryListing(resolved, context.Token);
                 context.Response.ContentType = "text/html; charset=utf-8";
                 byteCount = Encoding.UTF8.GetByteCount(html);
                 if (method == WHttpMethod.HEAD)
                 {
-                    await context.Response.Send(byteCount, context.Token);
+                    sent = await context.Response.Send(byteCount, context.Token);
                     byteCount = 0;
                     return;
                 }
 
-                await context.Response.Send(html, context.Token);
+                sent = await context.Response.Send(html, context.Token);
                 return;
             }
 
@@ -319,12 +199,18 @@ public sealed class HttpFileServerAdapter : IProtocolAdapter
                 return;
             }
 
-            byteCount = await SendFileAsync(context, resolved.FullPath, method, context.Token);
+            (sent, byteCount) = await SendFileAsync(context, resolved.FullPath, method, context.Token);
             if (context.Response.StatusCode == 416)
             {
                 result = TransferResult.Rejected;
                 failureMessage = "Requested byte range is not satisfiable.";
             }
+        }
+        catch (OperationCanceledException)
+        {
+            result = TransferResult.Cancelled;
+            failureMessage = "Request cancelled.";
+            byteCount = 0;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -344,15 +230,24 @@ public sealed class HttpFileServerAdapter : IProtocolAdapter
         }
         finally
         {
+            // Watson can signal a disconnected client with a false return value.
+            // The advertised length is not a measurement of a partial transfer.
+            if (!sent && result == TransferResult.Success)
+            {
+                result = context.Token.IsCancellationRequested ? TransferResult.Cancelled : TransferResult.Failed;
+                failureMessage = "Response transfer interrupted.";
+                byteCount = 0;
+            }
+
             var eventKind = result switch
             {
                 TransferResult.Rejected => TransferEventKind.RequestRejected,
-                TransferResult.Failed => TransferEventKind.DownloadFailed,
+                TransferResult.Failed or TransferResult.Cancelled => TransferEventKind.DownloadFailed,
                 _ when method == WHttpMethod.HEAD => TransferEventKind.CommandReceived,
                 _ => TransferEventKind.DownloadCompleted
             };
             var statusCode = context.Response.StatusCode.ToString(CultureInfo.InvariantCulture);
-            _eventBus.TryPublish(new TransferEvent(
+            EventBus.TryPublish(new TransferEvent(
                 DateTimeOffset.UtcNow,
                 Protocol,
                 eventKind,
@@ -370,7 +265,7 @@ public sealed class HttpFileServerAdapter : IProtocolAdapter
         }
     }
 
-    private static async Task<long> SendFileAsync(
+    private static async Task<(bool Sent, long Bytes)> SendFileAsync(
         HttpContextBase context,
         string fullPath,
         WHttpMethod method,
@@ -384,7 +279,9 @@ public sealed class HttpFileServerAdapter : IProtocolAdapter
             FileMode.Open,
             FileAccess.Read,
             FileShare.Read,
-            bufferSize: 128 * 1024,
+            // Watson already copies in 64 KiB blocks. Avoid a second large buffer
+            // for every open download, especially small files and range requests.
+            bufferSize: 1,
             FileOptions.Asynchronous | FileOptions.SequentialScan);
         var fileLength = stream?.Length ?? file.Length;
 
@@ -402,8 +299,7 @@ public sealed class HttpFileServerAdapter : IProtocolAdapter
         {
             context.Response.StatusCode = 416;
             context.Response.Headers.Add("Content-Range", $"bytes */{fileLength}");
-            await context.Response.Send(0, cancellationToken);
-            return 0;
+            return (await context.Response.Send(0, cancellationToken), 0);
         }
 
         var contentLength = range.Length;
@@ -418,17 +314,14 @@ public sealed class HttpFileServerAdapter : IProtocolAdapter
 
         if (method == WHttpMethod.HEAD)
         {
-            await context.Response.Send(contentLength, cancellationToken);
-            return 0;
+            return (await context.Response.Send(contentLength, cancellationToken), 0);
         }
 
         stream!.Position = range.Start;
-        await context.Response.Send(contentLength, stream, cancellationToken);
-
-        return contentLength;
+        return (await context.Response.Send(contentLength, stream, cancellationToken), contentLength);
     }
 
-    private static string BuildDirectoryListing(ResolvedPath resolved)
+    private static string BuildDirectoryListing(ResolvedPath resolved, CancellationToken cancellationToken)
     {
         var builder = new StringBuilder();
         // Root-relative links also work when the request URL has no trailing '/'.
@@ -444,37 +337,31 @@ public sealed class HttpFileServerAdapter : IProtocolAdapter
                 .AppendLine("\">..</a></td><td></td><td></td></tr>");
         }
 
-        foreach (var directory in Directory.EnumerateDirectories(resolved.FullPath).Order(StringComparer.OrdinalIgnoreCase))
+        // DirectoryInfo retains the metadata returned by enumeration. Reopening
+        // each path for its length and timestamp is expensive on network shares.
+        var entries = new DirectoryInfo(resolved.FullPath).EnumerateFileSystemInfos("*", new EnumerationOptions
         {
-            // One unreadable entry must not break the whole listing.
+            AttributesToSkip = FileAttributes.ReparsePoint,
+            IgnoreInaccessible = false
+        });
+        foreach (var entry in entries.OrderBy(item => item is FileInfo)
+                     .ThenBy(item => item.Name, StringComparer.OrdinalIgnoreCase))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
             try
             {
-                var info = new DirectoryInfo(directory);
-                var href = directoryUrl + Uri.EscapeDataString(info.Name) + "/";
-                builder.Append("<tr><td><a href=\"").Append(href).Append("\">")
-                    .Append(WebUtility.HtmlEncode(info.Name)).Append("/</a></td><td></td><td>")
-                    .Append(info.LastWriteTimeUtc.ToString("u", CultureInfo.InvariantCulture))
+                var suffix = entry is DirectoryInfo ? "/" : "";
+                var size = entry is FileInfo file ? file.Length.ToString(CultureInfo.InvariantCulture) : "";
+                var modified = entry.LastWriteTimeUtc.ToString("u", CultureInfo.InvariantCulture);
+                builder.Append("<tr><td><a href=\"").Append(directoryUrl)
+                    .Append(Uri.EscapeDataString(entry.Name)).Append(suffix).Append("\">")
+                    .Append(WebUtility.HtmlEncode(entry.Name)).Append(suffix)
+                    .Append("</a></td><td>").Append(size).Append("</td><td>").Append(modified)
                     .AppendLine("</td></tr>");
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-            }
-        }
-
-        foreach (var file in Directory.EnumerateFiles(resolved.FullPath).Order(StringComparer.OrdinalIgnoreCase))
-        {
-            try
-            {
-                var info = new FileInfo(file);
-                var href = directoryUrl + Uri.EscapeDataString(info.Name);
-                builder.Append("<tr><td><a href=\"").Append(href).Append("\">")
-                    .Append(WebUtility.HtmlEncode(info.Name)).Append("</a></td><td>")
-                    .Append(info.Length.ToString(CultureInfo.InvariantCulture)).Append("</td><td>")
-                    .Append(info.LastWriteTimeUtc.ToString("u", CultureInfo.InvariantCulture))
-                    .AppendLine("</td></tr>");
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
+                // Skip an unreadable entry without losing the rest of the listing.
             }
         }
 
@@ -539,25 +426,6 @@ public sealed class HttpFileServerAdapter : IProtocolAdapter
             .AuthenticatePassword(authorization.Username, authorization.Password)
             .Accepted;
     }
-
-    private void Publish(
-        TransferEventKind kind,
-        ProtocolConfiguration configuration,
-        TransferResult result)
-        => _eventBus.TryPublish(new TransferEvent(
-            DateTimeOffset.UtcNow,
-            Protocol,
-            kind,
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-            result,
-            $"{configuration.BindAddress}:{configuration.Port}",
-            null));
 
     private sealed record ByteRange(long Start, long End, long Length, bool IsPartial);
 }

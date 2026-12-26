@@ -7,7 +7,9 @@ namespace DataService.Infrastructure.Certificates;
 
 public sealed class CertificateManager : ICertificateManager
 {
-    public async Task<X509Certificate2> GetOrCreateAsync(
+    private static readonly SemaphoreSlim CreationLock = new(1, 1);
+
+    public Task<X509Certificate2> GetOrCreateAsync(
         CertificatePurpose purpose,
         CertificateSettings settings,
         CancellationToken cancellationToken)
@@ -17,17 +19,41 @@ public sealed class CertificateManager : ICertificateManager
             throw new ArgumentException("Certificate directory is required.", nameof(settings));
         }
 
-        Directory.CreateDirectory(settings.DirectoryPath);
+        // RSA generation, DNS resolution and importing a PFX are synchronous.
+        // Keep them off the desktop dispatcher even on a first start.
+        return Task.Run(() => LoadOrCreateAsync(purpose, settings, cancellationToken), cancellationToken);
+    }
+
+    private static async Task<X509Certificate2> LoadOrCreateAsync(
+        CertificatePurpose purpose, CertificateSettings settings, CancellationToken cancellationToken)
+    {
         var certificatePath = Path.Combine(settings.DirectoryPath, $"{purpose.ToString().ToLowerInvariant()}.pfx");
 
-        if (File.Exists(certificatePath))
+        if (!File.Exists(certificatePath))
         {
-            return X509CertificateLoader.LoadPkcs12FromFile(
-                certificatePath,
-                (string?)null,
-                X509KeyStorageFlags.Exportable);
+            await CreationLock.WaitAsync(cancellationToken);
+            try
+            {
+                if (!File.Exists(certificatePath))
+                {
+                    Directory.CreateDirectory(settings.DirectoryPath);
+                    await CreateCertificateAsync(purpose, certificatePath, cancellationToken);
+                }
+            }
+            finally
+            {
+                CreationLock.Release();
+            }
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
+        return X509CertificateLoader.LoadPkcs12FromFile(
+            certificatePath, (string?)null, X509KeyStorageFlags.Exportable);
+    }
+
+    private static async Task CreateCertificateAsync(
+        CertificatePurpose purpose, string certificatePath, CancellationToken cancellationToken)
+    {
         using var rsa = RSA.Create(3072);
         var request = new CertificateRequest(
             $"CN=ProtoHydra {purpose}",
@@ -55,13 +81,28 @@ public sealed class CertificateManager : ICertificateManager
         using var created = request.CreateSelfSigned(
             DateTimeOffset.UtcNow.AddMinutes(-5),
             DateTimeOffset.UtcNow.AddYears(5));
-        var certificate = X509CertificateLoader.LoadPkcs12(
-            created.Export(X509ContentType.Pfx),
-            (string?)null,
-            X509KeyStorageFlags.Exportable);
-
-        await File.WriteAllBytesAsync(certificatePath, certificate.Export(X509ContentType.Pfx), cancellationToken);
-        return certificate;
+        cancellationToken.ThrowIfCancellationRequested();
+        var temporaryPath = $"{certificatePath}.{Guid.NewGuid():N}.tmp";
+        var pfx = created.Export(X509ContentType.Pfx);
+        try
+        {
+            await File.WriteAllBytesAsync(temporaryPath, pfx, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                File.Move(temporaryPath, certificatePath, overwrite: false);
+            }
+            catch (IOException) when (File.Exists(certificatePath))
+            {
+                // Another process published its complete certificate first.
+                // Both instances will load the winner from the final path.
+            }
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(pfx);
+            File.Delete(temporaryPath);
+        }
     }
 
     private static IEnumerable<IPAddress> GetLocalAddresses()

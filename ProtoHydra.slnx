@@ -11,6 +11,7 @@
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/DataService.Core.Tests/DataService.Core.Tests.csproj" />
+    <Project Path="tests/DataService.Gui.Tests/DataService.Gui.Tests.csproj" />
     <Project Path="tests/DataService.IntegrationTests/DataService.IntegrationTests.csproj" />
   </Folder>
 </Solution>

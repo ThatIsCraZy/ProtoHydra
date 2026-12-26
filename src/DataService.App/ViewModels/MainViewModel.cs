@@ -18,6 +18,7 @@ namespace DataService.App.ViewModels;
 public sealed partial class MainViewModel : ObservableObject, IDisposable
 {
     private const int MaxLogEvents = 1_000;
+    private const int LogBatchSize = 64;
     private const int MaxTrafficSamples = 60;
 
     private readonly AppConfiguration _configuration;
@@ -49,7 +50,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private bool _isCapturing;
     private bool _isApplyingRootPath;
     private string _captureStatusText = "";
-    private TransferCaptureSession? _captureSession;
+    private volatile TransferCaptureSession? _captureSession;
     private bool _hasIoErrors;
 
     public MainViewModel(
@@ -138,8 +139,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             };
         }
 
-        _eventPumpTask = Task.Run(ReadEventsAsync);
-        _trafficSamplerTask = Task.Run(SampleTrafficAsync);
+        var lifetime = _disposeTokenSource.Token;
+        _eventPumpTask = Task.Run(() => ReadEventsAsync(lifetime));
+        _trafficSamplerTask = Task.Run(() => SampleTrafficAsync(lifetime));
         _ = RefreshFirewallStatusAsync();
     }
 
@@ -423,68 +425,87 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    private async Task ReadEventsAsync()
+    private async Task ReadEventsAsync(CancellationToken cancellationToken)
     {
+        var reader = _eventBus.Reader;
+        var batch = new List<TransferEvent>(LogBatchSize);
         try
         {
-            await foreach (var transferEvent in _eventBus.Reader.ReadAllAsync(_disposeTokenSource.Token))
+            while (await reader.WaitToReadAsync(cancellationToken))
             {
-                if (transferEvent.ByteCount is > 0)
+                batch.Clear();
+                var hasErrors = false;
+                while (batch.Count < LogBatchSize && reader.TryRead(out var transferEvent))
                 {
-                    lock (_currentBytes)
+                    batch.Add(transferEvent);
+                    // Capture and error reporting continue while the live log is paused.
+                    _captureSession?.Record(transferEvent);
+                    if (transferEvent.IoError is { } category)
                     {
-                        _currentBytes[transferEvent.Protocol] += transferEvent.ByteCount.Value;
+                        _ioErrorLog.Report(new IoErrorEntry(
+                            transferEvent.Timestamp, transferEvent.Protocol, category,
+                            transferEvent.RelativePath, transferEvent.Message ?? ""));
+                        hasErrors = true;
                     }
                 }
 
-                // Capture also records while the live log is paused.
-                _captureSession?.Record(transferEvent);
-
-                if (transferEvent.IoError is { } ioCategory)
+                lock (_currentBytes)
                 {
-                    _ioErrorLog.Report(new IoErrorEntry(
-                        transferEvent.Timestamp,
-                        transferEvent.Protocol,
-                        ioCategory,
-                        transferEvent.RelativePath,
-                        transferEvent.Message ?? ""));
-                    await Dispatcher.UIThread.InvokeAsync(() =>
+                    foreach (var item in batch)
                     {
-                        HasIoErrors = true;
-                        OnPropertyChanged(nameof(IoStatusText));
-                        OnPropertyChanged(nameof(IoErrorEntries));
-                    });
+                        if (item.ByteCount is > 0)
+                        {
+                            _currentBytes[item.Protocol] += item.ByteCount.Value;
+                        }
+                    }
                 }
 
-                if (IsLogPaused)
+                if (!hasErrors && Volatile.Read(ref _isLogPaused))
                 {
                     continue;
                 }
 
+                // Await before reusing the batch. The dispatcher can service input
+                // between batches, even when the channel stays continuously full.
                 await Dispatcher.UIThread.InvokeAsync(() =>
                 {
-                    LiveLog.Insert(0, new LogEventViewModel(transferEvent));
-                    while (LiveLog.Count > MaxLogEvents)
+                    if (hasErrors)
+                    {
+                        HasIoErrors = _ioErrorLog.Count > 0;
+                        OnPropertyChanged(nameof(IoStatusText));
+                        OnPropertyChanged(nameof(IoErrorEntries));
+                    }
+
+                    if (IsLogPaused)
+                    {
+                        return;
+                    }
+
+                    while (LiveLog.Count + batch.Count > MaxLogEvents)
                     {
                         LiveLog.RemoveAt(LiveLog.Count - 1);
                     }
 
-                    OnPropertyChanged(nameof(ServiceStatus));
-                });
+                    foreach (var item in batch)
+                    {
+                        LiveLog.Insert(0, new LogEventViewModel(item));
+                    }
+                }, DispatcherPriority.Background, cancellationToken);
             }
         }
-        catch (OperationCanceledException) when (_disposeTokenSource.IsCancellationRequested)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            // The window closed with an empty channel or a pending UI batch.
         }
     }
 
-    private async Task SampleTrafficAsync()
+    private async Task SampleTrafficAsync(CancellationToken cancellationToken)
     {
         try
         {
-            while (!_disposeTokenSource.IsCancellationRequested)
+            while (!cancellationToken.IsCancellationRequested)
             {
-                await Task.Delay(TimeSpan.FromSeconds(1), _disposeTokenSource.Token);
+                await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken);
 
                 Dictionary<ProtocolKind, long> snapshot;
                 lock (_currentBytes)
@@ -507,11 +528,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
                     AddTrafficSample("All", total);
                     PublishTrafficView();
-                });
+                }, DispatcherPriority.Background, cancellationToken);
             }
         }
-        catch (OperationCanceledException) when (_disposeTokenSource.IsCancellationRequested)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            // Normal shutdown.
         }
     }
 

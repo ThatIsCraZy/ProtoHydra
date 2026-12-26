@@ -12,6 +12,37 @@ public sealed class CertificateManagerTests : IDisposable
     }
 
     [Fact]
+    public async Task ConcurrentFirstUse_ReturnsSameCertificateAndLeavesOnlyTheCompletePfx()
+    {
+        var settings = new CertificateSettings(_certificateDirectory);
+        var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var requests = Enumerable.Range(0, 3).Select(async _ =>
+        {
+            await start.Task;
+            using var certificate = await new CertificateManager().GetOrCreateAsync(
+                CertificatePurpose.Https, settings, CancellationToken.None);
+            Assert.True(certificate.HasPrivateKey);
+            return certificate.Thumbprint;
+        }).ToArray();
+
+        start.SetResult();
+        var thumbprints = await Task.WhenAll(requests);
+        using var persisted = await new CertificateManager().GetOrCreateAsync(
+            CertificatePurpose.Https, settings, CancellationToken.None);
+        Assert.All(thumbprints, thumbprint => Assert.Equal(persisted.Thumbprint, thumbprint));
+        Assert.Equal(Path.Combine(_certificateDirectory, "https.pfx"), Assert.Single(Directory.GetFiles(_certificateDirectory)));
+    }
+
+    [Fact]
+    public async Task CancelledRequest_DoesNotCreateCertificateOrTemporaryFile()
+    {
+        var settings = new CertificateSettings(_certificateDirectory);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            new CertificateManager().GetOrCreateAsync(CertificatePurpose.Ftps, settings, new CancellationToken(true)));
+        Assert.False(Directory.Exists(_certificateDirectory) && Directory.EnumerateFiles(_certificateDirectory).Any());
+    }
+
+    [Fact]
     public async Task GetOrCreateAsync_PersistsAndReusesCertificate()
     {
         var manager = new CertificateManager();
